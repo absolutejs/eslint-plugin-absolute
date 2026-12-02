@@ -140,4 +140,18 @@ describe("absolute/no-cycle", () => {
 		);
 		expect(await lint(root, "src/a.ts")).toHaveLength(1);
 	});
+
+	test("an import/no-cycle config moves over as written", async () => {
+		const root = project({
+			"src/a.ts": `import { b } from "./b";\nexport const a = () => b;\n`,
+			"src/b.ts": `import { a } from "./a";\nexport const b = () => a;\n`
+		});
+		expect(
+			await lint(root, "src/a.ts", {
+				disableScc: true,
+				ignoreExternal: true,
+				maxDepth: "∞"
+			})
+		).toHaveLength(1);
+	});
 });
