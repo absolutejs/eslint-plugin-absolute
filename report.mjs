@@ -15,8 +15,10 @@ const projectRequire = createRequire(join(process.cwd(), "package.json"));
  * to 1.2 s on a 355-file app). The cache is keyed by ESLint's version, the
  * manifest, the lockfile and the config: ESLint's own key covers the config
  * object but not the plugin code behind it, so an upgrade starts a new cache.
- * A config with type-aware rules is never cached: a file's findings can then
- * depend on files that didn't change. */
+ * A config with type-aware rules, or with rules that read other files (an
+ * import cycle can appear in an unchanged file when another one changes), is
+ * never cached: a file's findings can then depend on files that didn't
+ * change. */
 const CONFIG_FILES = [
 	"eslint.config.js",
 	"eslint.config.mjs",
@@ -34,9 +36,35 @@ const KEY_FILES = [
 	"yarn.lock",
 	...CONFIG_FILES
 ];
-const SAMPLE_FILES = ["index.ts", "index.tsx", "src/index.ts", "src/index.tsx"];
+/* A config without `files` applies only to JavaScript, so it is asked about
+ * JavaScript too. */
+const SAMPLE_FILES = [
+	"index.ts",
+	"index.tsx",
+	"index.js",
+	"index.mjs",
+	"src/index.ts",
+	"src/index.tsx",
+	"src/index.js"
+];
 
-const typeAware = async (eslint) => {
+/* Rules whose findings in a file depend on other files. */
+const enabled = (entry) => {
+	const level = Array.isArray(entry) ? entry[0] : entry;
+
+	return level !== 0 && level !== "off" && level !== undefined;
+};
+const readsOtherFiles = (rules = {}) =>
+	Object.entries(rules).some(
+		([name, entry]) =>
+			enabled(entry) &&
+			(name.endsWith("/no-cycle") ||
+				(name.endsWith("/no-unused-modules") &&
+					Array.isArray(entry) &&
+					entry[1]?.unusedExports === true))
+	);
+
+const dependsOnOtherFiles = async (eslint) => {
 	const configs = await Promise.all(
 		SAMPLE_FILES.map((file) =>
 			eslint.calculateConfigForFile(file).catch(() => undefined)
@@ -47,7 +75,10 @@ const typeAware = async (eslint) => {
 		const options = config?.languageOptions?.parserOptions;
 
 		return Boolean(
-			options?.project || options?.projectService || options?.programs
+			options?.project ||
+			options?.projectService ||
+			options?.programs ||
+			readsOtherFiles(config?.rules)
 		);
 	});
 };
@@ -74,7 +105,7 @@ try {
 	const { ESLint } = projectRequire("eslint");
 	const cached = cacheOptions(ESLint);
 	const eslint =
-		cached.cache && !(await typeAware(new ESLint()))
+		cached.cache && !(await dependsOnOtherFiles(new ESLint()))
 			? new ESLint(cached)
 			: new ESLint();
 	const reports = await eslint.lintFiles(["."]);

@@ -5,6 +5,20 @@
 		{
 			"changes": [
 				{
+					"kind": "added",
+					"summary": "absolute/no-cycle: import cycles found the way the project's TypeScript resolves imports, with the whole loop"
+				},
+				{
+					"kind": "fixed",
+					"summary": "The project reporter no longer caches results for rules that read other files"
+				}
+			],
+			"date": "2026-12-02",
+			"version": "0.16.0"
+		},
+		{
+			"changes": [
+				{
 					"detail": "report.mjs linted every file on every run, so Studio's check after a one-line change took as long as the first (5.4 s on a 355-file app). With ABSOLUTE_ESLINT_REPORT_CACHE naming a directory it keeps ESLint's result cache there, by content, keyed by ESLint's version, the manifest, the lockfile and the config (ESLint's own key covers the config object, not the plugin code behind it), and re-lints only what changed: 1.2 s. A config with type-aware rules is never cached, since a file's findings can then depend on files that didn't change.",
 					"kind": "added",
 					"summary": "The project reporter keeps a result cache, so a check after a small change re-lints only that change"

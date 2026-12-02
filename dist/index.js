@@ -509,6 +509,268 @@ var noRawBrowserFetch = createRule({
   name: "no-raw-browser-fetch"
 });
 
+// src/rules/no-cycle.ts
+import { relative, resolve as resolve2 } from "path";
+
+// src/utils/importGraph.ts
+import { readFileSync, statSync } from "fs";
+import { dirname, extname, resolve } from "path";
+import ts from "typescript";
+var SOURCE_EXTENSIONS = new Set([
+  ".cjs",
+  ".cts",
+  ".js",
+  ".jsx",
+  ".mjs",
+  ".mts",
+  ".ts",
+  ".tsx"
+]);
+var scriptKind = (file) => {
+  const extension = extname(file);
+  if (extension === ".tsx")
+    return ts.ScriptKind.TSX;
+  if (extension === ".jsx")
+    return ts.ScriptKind.JSX;
+  if ([".js", ".mjs", ".cjs"].includes(extension))
+    return ts.ScriptKind.JS;
+  return ts.ScriptKind.TS;
+};
+var importLoadsValues = (clause) => {
+  if (!clause)
+    return true;
+  if (clause.isTypeOnly)
+    return false;
+  if (clause.name)
+    return true;
+  const bindings = clause.namedBindings;
+  if (!bindings || ts.isNamespaceImport(bindings))
+    return true;
+  return bindings.elements.length === 0 || bindings.elements.some((element) => !element.isTypeOnly);
+};
+var exportLoadsValues = (declaration) => {
+  if (declaration.isTypeOnly)
+    return false;
+  const clause = declaration.exportClause;
+  if (!clause || ts.isNamespaceExport(clause))
+    return true;
+  return clause.elements.length === 0 || clause.elements.some((element) => !element.isTypeOnly);
+};
+var readImports = (file, text) => {
+  const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, false, scriptKind(file));
+  const found = [];
+  const lineOf = (node) => source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
+  for (const statement of source.statements) {
+    if (ts.isImportDeclaration(statement) && ts.isStringLiteral(statement.moduleSpecifier) && importLoadsValues(statement.importClause))
+      found.push({
+        dynamic: false,
+        line: lineOf(statement),
+        specifier: statement.moduleSpecifier.text
+      });
+    if (ts.isExportDeclaration(statement) && statement.moduleSpecifier && ts.isStringLiteral(statement.moduleSpecifier) && exportLoadsValues(statement))
+      found.push({
+        dynamic: false,
+        line: lineOf(statement),
+        specifier: statement.moduleSpecifier.text
+      });
+  }
+  if (!text.includes("import("))
+    return found;
+  const visit = (node) => {
+    if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
+      const [argument] = node.arguments;
+      if (argument && ts.isStringLiteralLike(argument))
+        found.push({
+          dynamic: true,
+          line: lineOf(node),
+          specifier: argument.text
+        });
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return found;
+};
+var resolvers = new Map;
+var NO_CONFIG = "\x00no-tsconfig";
+var resolverFor = (file) => {
+  const config = ts.findConfigFile(dirname(file), ts.sys.fileExists, "tsconfig.json") ?? NO_CONFIG;
+  const known = resolvers.get(config);
+  if (known)
+    return known;
+  const options = config === NO_CONFIG ? {
+    allowJs: true,
+    module: ts.ModuleKind.ESNext,
+    moduleResolution: ts.ModuleResolutionKind.Bundler
+  } : ts.parseJsonConfigFileContent(ts.readConfigFile(config, ts.sys.readFile).config ?? {}, ts.sys, dirname(config)).options;
+  const created = {
+    cache: ts.createModuleResolutionCache(config === NO_CONFIG ? dirname(file) : dirname(config), (name) => name, options),
+    files: new Map,
+    options: { ...options, allowJs: true }
+  };
+  resolvers.set(config, created);
+  return created;
+};
+var resolveImport = (resolver, specifier, from) => {
+  const resolved = ts.resolveModuleName(specifier, from, resolver.options, ts.sys, resolver.cache).resolvedModule;
+  if (!resolved || resolved.isExternalLibraryImport || resolved.resolvedFileName.endsWith(".d.ts") || !SOURCE_EXTENSIONS.has(extname(resolved.resolvedFileName)))
+    return null;
+  return resolve(resolved.resolvedFileName);
+};
+var toEdges = (resolver, file, raw) => raw.flatMap((entry) => {
+  const target = resolveImport(resolver, entry.specifier, file);
+  return target && target !== file ? [{ ...entry, target }] : [];
+});
+var edgesOf = (resolver, file) => {
+  let stats;
+  try {
+    stats = statSync(file);
+  } catch {
+    resolver.files.delete(file);
+    return [];
+  }
+  const known = resolver.files.get(file);
+  if (known && known.mtimeMs === stats.mtimeMs && known.size === stats.size)
+    return known.edges;
+  let text;
+  try {
+    text = readFileSync(file, "utf8");
+  } catch {
+    return [];
+  }
+  const edges = toEdges(resolver, file, readImports(file, text));
+  resolver.files.set(file, {
+    edges,
+    mtimeMs: stats.mtimeMs,
+    size: stats.size
+  });
+  return edges;
+};
+var resolveFromFile = (specifier, file) => resolveImport(resolverFor(file), specifier, file);
+var pathTo = (previous, last) => {
+  const path = [last];
+  for (let step = previous.get(last);step; step = previous.get(step))
+    path.unshift(step);
+  return path;
+};
+var shortestPathBack = (file, start, search) => {
+  const resolver = resolverFor(file);
+  const previous = new Map([[start, null]]);
+  const followed = (edge) => search.dynamic || !edge.dynamic;
+  const expand = (current) => {
+    const edges = edgesOf(resolver, current).filter(followed);
+    if (edges.some((edge) => edge.target === file))
+      return { back: [...pathTo(previous, current), file], next: [] };
+    const unseen = edges.map((edge) => edge.target).filter((target) => !previous.has(target));
+    unseen.forEach((target) => previous.set(target, current));
+    return { back: null, next: unseen };
+  };
+  const level = (frontier) => {
+    const next = [];
+    for (const current of frontier) {
+      const step = expand(current);
+      if (step.back)
+        return { back: step.back, next };
+      next.push(...step.next);
+    }
+    return { back: null, next };
+  };
+  let frontier = [start];
+  for (let depth = 1;frontier.length > 0 && depth <= search.maxDepth; depth++) {
+    const reached = level(frontier);
+    if (reached.back)
+      return reached.back;
+    frontier = reached.next;
+  }
+  return null;
+};
+
+// src/rules/no-cycle.ts
+var loadsValues = (node) => {
+  if (node.type === "ImportExpression")
+    return true;
+  if (node.type === "ImportDeclaration")
+    return node.importKind !== "type" && (node.specifiers.length === 0 || node.specifiers.some((specifier) => specifier.type !== "ImportSpecifier" || specifier.importKind !== "type"));
+  if (node.exportKind === "type")
+    return false;
+  if (node.type === "ExportAllDeclaration")
+    return true;
+  return node.specifiers.length === 0 || node.specifiers.some((specifier) => specifier.exportKind !== "type");
+};
+var sourceOf = (node) => {
+  const { source } = node;
+  if (!source)
+    return null;
+  if (source.type === "Literal" && typeof source.value === "string")
+    return source.value;
+  if (source.type === "TemplateLiteral" && source.expressions.length === 0 && source.quasis[0])
+    return source.quasis[0].value.cooked;
+  return null;
+};
+var noCycle = createRule({
+  create(context, [options]) {
+    const file = resolve2(context.physicalFilename);
+    if (context.physicalFilename === "<text>")
+      return {};
+    const maxDepth = typeof options?.maxDepth === "number" ? options.maxDepth : Infinity;
+    const dynamic = !options?.allowUnsafeDynamicCyclicDependency;
+    const root = context.cwd;
+    const shown = (path) => relative(root, path) || path;
+    const check = (node) => {
+      if (!loadsValues(node))
+        return;
+      if (node.type === "ImportExpression" && !dynamic)
+        return;
+      const specifier = sourceOf(node);
+      if (specifier === null)
+        return;
+      const target = resolveFromFile(specifier, file);
+      if (!target || target === file)
+        return;
+      const back = shortestPathBack(file, target, { dynamic, maxDepth });
+      if (!back)
+        return;
+      context.report({
+        data: { loop: [file, ...back].map(shown).join(" \u2192 ") },
+        messageId: "cycle",
+        node
+      });
+    };
+    return {
+      ExportAllDeclaration: check,
+      ExportNamedDeclaration: check,
+      ImportDeclaration: check,
+      ImportExpression: check
+    };
+  },
+  defaultOptions: [{}],
+  meta: {
+    docs: {
+      description: "Forbid imports that lead back to the importing module, resolved as the project's TypeScript resolves them"
+    },
+    messages: {
+      cycle: "Dependency cycle: {{loop}}. Move what both sides need into a module neither imports."
+    },
+    schema: [
+      {
+        additionalProperties: false,
+        properties: {
+          allowUnsafeDynamicCyclicDependency: { type: "boolean" },
+          maxDepth: {
+            anyOf: [
+              { minimum: 1, type: "integer" },
+              { enum: ["\u221E"], type: "string" }
+            ]
+          }
+        },
+        type: "object"
+      }
+    ],
+    type: "problem"
+  },
+  name: "no-cycle"
+});
+
 // src/rules/explicit-object-types.ts
 var explicitObjectTypes = createRule({
   create(context) {
@@ -559,7 +821,7 @@ var explicitObjectTypes = createRule({
 });
 
 // src/rules/sort-keys-fixable.ts
-import * as ts from "typescript";
+import * as ts2 from "typescript";
 var SORT_BEFORE = -1;
 var LAST_ENTRY = -1;
 var PURE_CONSTRUCTORS = new Set(["Date"]);
@@ -1042,68 +1304,68 @@ var sortKeysFixable = createRule({
       return isPure;
     };
     const ASSIGNMENT_OPERATOR_KINDS = new Set([
-      ts.SyntaxKind.EqualsToken,
-      ts.SyntaxKind.PlusEqualsToken,
-      ts.SyntaxKind.MinusEqualsToken,
-      ts.SyntaxKind.AsteriskEqualsToken,
-      ts.SyntaxKind.AsteriskAsteriskEqualsToken,
-      ts.SyntaxKind.SlashEqualsToken,
-      ts.SyntaxKind.PercentEqualsToken,
-      ts.SyntaxKind.AmpersandEqualsToken,
-      ts.SyntaxKind.BarEqualsToken,
-      ts.SyntaxKind.CaretEqualsToken,
-      ts.SyntaxKind.LessThanLessThanEqualsToken,
-      ts.SyntaxKind.GreaterThanGreaterThanEqualsToken,
-      ts.SyntaxKind.GreaterThanGreaterThanGreaterThanEqualsToken,
-      ts.SyntaxKind.AmpersandAmpersandEqualsToken,
-      ts.SyntaxKind.BarBarEqualsToken,
-      ts.SyntaxKind.QuestionQuestionEqualsToken
+      ts2.SyntaxKind.EqualsToken,
+      ts2.SyntaxKind.PlusEqualsToken,
+      ts2.SyntaxKind.MinusEqualsToken,
+      ts2.SyntaxKind.AsteriskEqualsToken,
+      ts2.SyntaxKind.AsteriskAsteriskEqualsToken,
+      ts2.SyntaxKind.SlashEqualsToken,
+      ts2.SyntaxKind.PercentEqualsToken,
+      ts2.SyntaxKind.AmpersandEqualsToken,
+      ts2.SyntaxKind.BarEqualsToken,
+      ts2.SyntaxKind.CaretEqualsToken,
+      ts2.SyntaxKind.LessThanLessThanEqualsToken,
+      ts2.SyntaxKind.GreaterThanGreaterThanEqualsToken,
+      ts2.SyntaxKind.GreaterThanGreaterThanGreaterThanEqualsToken,
+      ts2.SyntaxKind.AmpersandAmpersandEqualsToken,
+      ts2.SyntaxKind.BarBarEqualsToken,
+      ts2.SyntaxKind.QuestionQuestionEqualsToken
     ]);
     const addTsBoundIdentifiers = (node, stableLocals) => {
-      if (node.kind === ts.SyntaxKind.OmittedExpression) {
+      if (node.kind === ts2.SyntaxKind.OmittedExpression) {
         return;
       }
-      if (ts.isIdentifier(node)) {
+      if (ts2.isIdentifier(node)) {
         stableLocals.add(node.text);
         return;
       }
-      if (ts.isBindingElement(node)) {
+      if (ts2.isBindingElement(node)) {
         addTsBoundIdentifiers(node.name, stableLocals);
         return;
       }
-      if (ts.isObjectBindingPattern(node) || ts.isArrayBindingPattern(node)) {
+      if (ts2.isObjectBindingPattern(node) || ts2.isArrayBindingPattern(node)) {
         node.elements.forEach((element) => addTsBoundIdentifiers(element, stableLocals));
       }
     };
     const getCalleeIdentifier = (callee) => {
-      if (ts.isIdentifier(callee)) {
+      if (ts2.isIdentifier(callee)) {
         return callee;
       }
-      if (ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.name)) {
+      if (ts2.isPropertyAccessExpression(callee) && ts2.isIdentifier(callee.name)) {
         return callee.name;
       }
       return null;
     };
     const getTsCalleePath = (callee) => {
-      if (ts.isParenthesizedExpression(callee)) {
+      if (ts2.isParenthesizedExpression(callee)) {
         return getTsCalleePath(callee.expression);
       }
-      if (ts.isIdentifier(callee)) {
+      if (ts2.isIdentifier(callee)) {
         return callee.text;
       }
-      if (ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.name)) {
+      if (ts2.isPropertyAccessExpression(callee) && ts2.isIdentifier(callee.name)) {
         const objectPath = getTsCalleePath(callee.expression);
         return objectPath === null ? null : `${objectPath}.${callee.name.text}`;
       }
       return null;
     };
     const getFunctionLikeFromDeclaration = (declaration) => {
-      if (ts.isFunctionDeclaration(declaration)) {
+      if (ts2.isFunctionDeclaration(declaration)) {
         return declaration;
       }
-      if (ts.isVariableDeclaration(declaration) && declaration.initializer) {
+      if (ts2.isVariableDeclaration(declaration) && declaration.initializer) {
         const init = declaration.initializer;
-        if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
+        if (ts2.isArrowFunction(init) || ts2.isFunctionExpression(init)) {
           return init;
         }
       }
@@ -1124,7 +1386,7 @@ var sortKeysFixable = createRule({
       if (!symbol) {
         return false;
       }
-      const target = symbol.flags & ts.SymbolFlags.Alias ? tsChecker.getAliasedSymbol(symbol) : symbol;
+      const target = symbol.flags & ts2.SymbolFlags.Alias ? tsChecker.getAliasedSymbol(symbol) : symbol;
       const declaration = target.declarations?.[0];
       if (!declaration) {
         return false;
@@ -1132,20 +1394,20 @@ var sortKeysFixable = createRule({
       if (declaration.getSourceFile().isDeclarationFile) {
         return pureImports.has(name);
       }
-      if (ts.isVariableDeclaration(declaration) && declaration.initializer && declaration.parent && ts.isVariableDeclarationList(declaration.parent) && declaration.parent.flags & ts.NodeFlags.Const) {
+      if (ts2.isVariableDeclaration(declaration) && declaration.initializer && declaration.parent && ts2.isVariableDeclarationList(declaration.parent) && declaration.parent.flags & ts2.NodeFlags.Const) {
         return isPureTsExpression(declaration.initializer, new Set);
       }
-      if (ts.isVariableDeclaration(declaration) || ts.isFunctionDeclaration(declaration) || ts.isClassDeclaration(declaration) || ts.isParameter(declaration) || ts.isBindingElement(declaration)) {
+      if (ts2.isVariableDeclaration(declaration) || ts2.isFunctionDeclaration(declaration) || ts2.isClassDeclaration(declaration) || ts2.isParameter(declaration) || ts2.isBindingElement(declaration)) {
         return true;
       }
       return false;
     };
     const isPureTsLocalAssignment = (expression, stableLocals) => {
-      if (!ts.isBinaryExpression(expression))
+      if (!ts2.isBinaryExpression(expression))
         return false;
       if (!ASSIGNMENT_OPERATOR_KINDS.has(expression.operatorToken.kind))
         return false;
-      if (!ts.isIdentifier(expression.left))
+      if (!ts2.isIdentifier(expression.left))
         return false;
       if (!stableLocals.has(expression.left.text))
         return false;
@@ -1161,16 +1423,16 @@ var sortKeysFixable = createRule({
       return true;
     };
     const isPureTsStatement = (statement, stableLocals) => {
-      if (ts.isReturnStatement(statement)) {
+      if (ts2.isReturnStatement(statement)) {
         return !statement.expression || isPureTsExpression(statement.expression, stableLocals);
       }
-      if (ts.isVariableStatement(statement)) {
+      if (ts2.isVariableStatement(statement)) {
         return isPureTsVariableStatement(statement, stableLocals);
       }
-      if (ts.isExpressionStatement(statement)) {
+      if (ts2.isExpressionStatement(statement)) {
         return isPureTsLocalAssignment(statement.expression, stableLocals);
       }
-      if (ts.isIfStatement(statement)) {
+      if (ts2.isIfStatement(statement)) {
         if (!isPureTsExpression(statement.expression, stableLocals)) {
           return false;
         }
@@ -1183,13 +1445,13 @@ var sortKeysFixable = createRule({
         }
         return true;
       }
-      if (ts.isBlock(statement)) {
+      if (ts2.isBlock(statement)) {
         return isPureTsBlock(statement, new Set(stableLocals));
       }
       return false;
     };
     const isPureTsStatementOrBlock = (statement, stableLocals) => {
-      if (ts.isBlock(statement)) {
+      if (ts2.isBlock(statement)) {
         return isPureTsBlock(statement, stableLocals);
       }
       return isPureTsStatement(statement, stableLocals);
@@ -1217,7 +1479,7 @@ var sortKeysFixable = createRule({
       }
       let pure = false;
       if (func.body) {
-        pure = ts.isBlock(func.body) ? isPureTsBlock(func.body, stableLocals) : isPureTsExpression(func.body, stableLocals);
+        pure = ts2.isBlock(func.body) ? isPureTsBlock(func.body, stableLocals) : isPureTsExpression(func.body, stableLocals);
       }
       importedCallPurityInProgress.delete(func);
       importedCallPurityCache.set(func, pure);
@@ -1225,7 +1487,7 @@ var sortKeysFixable = createRule({
     };
     const isPureTsCallExpression = (node, stableLocals) => {
       const argsArePure = node.arguments.every((argument) => {
-        if (ts.isSpreadElement(argument)) {
+        if (ts2.isSpreadElement(argument)) {
           return isPureTsExpression(argument.expression, stableLocals);
         }
         return isPureTsExpression(argument, stableLocals);
@@ -1237,7 +1499,7 @@ var sortKeysFixable = createRule({
       if (calleePath !== null && pureImports.has(calleePath)) {
         return true;
       }
-      if (ts.isPropertyAccessExpression(node.expression)) {
+      if (ts2.isPropertyAccessExpression(node.expression)) {
         const memberName = node.expression.name.text;
         if (PURE_MEMBER_METHODS.has(memberName)) {
           return isPureTsExpression(node.expression.expression, stableLocals);
@@ -1257,7 +1519,7 @@ var sortKeysFixable = createRule({
       if (!symbol) {
         return false;
       }
-      const target = symbol.flags & ts.SymbolFlags.Alias ? tsChecker.getAliasedSymbol(symbol) : symbol;
+      const target = symbol.flags & ts2.SymbolFlags.Alias ? tsChecker.getAliasedSymbol(symbol) : symbol;
       const declaration = target.declarations?.[0];
       if (!declaration) {
         return false;
@@ -1275,85 +1537,85 @@ var sortKeysFixable = createRule({
       if (!node) {
         return false;
       }
-      if (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isTypeAssertionExpression(node) || ts.isNonNullExpression(node) || ts.isSatisfiesExpression(node)) {
+      if (ts2.isParenthesizedExpression(node) || ts2.isAsExpression(node) || ts2.isTypeAssertionExpression(node) || ts2.isNonNullExpression(node) || ts2.isSatisfiesExpression(node)) {
         return isPureTsExpression(node.expression, stableLocals);
       }
-      if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node) || ts.isNumericLiteral(node) || ts.isBigIntLiteral(node) || node.kind === ts.SyntaxKind.TrueKeyword || node.kind === ts.SyntaxKind.FalseKeyword || node.kind === ts.SyntaxKind.NullKeyword) {
+      if (ts2.isStringLiteral(node) || ts2.isNoSubstitutionTemplateLiteral(node) || ts2.isNumericLiteral(node) || ts2.isBigIntLiteral(node) || node.kind === ts2.SyntaxKind.TrueKeyword || node.kind === ts2.SyntaxKind.FalseKeyword || node.kind === ts2.SyntaxKind.NullKeyword) {
         return true;
       }
-      if (ts.isFunctionExpression(node) || ts.isArrowFunction(node) || ts.isClassExpression(node)) {
+      if (ts2.isFunctionExpression(node) || ts2.isArrowFunction(node) || ts2.isClassExpression(node)) {
         return true;
       }
-      if (node.kind === ts.SyntaxKind.ThisKeyword) {
+      if (node.kind === ts2.SyntaxKind.ThisKeyword) {
         return stableLocals.has("this");
       }
-      if (ts.isIdentifier(node)) {
+      if (ts2.isIdentifier(node)) {
         return isPureTsIdentifier(node, stableLocals);
       }
-      if (ts.isTemplateExpression(node)) {
+      if (ts2.isTemplateExpression(node)) {
         return node.templateSpans.every((span) => isPureTsExpression(span.expression, stableLocals));
       }
-      if (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) {
+      if (ts2.isPrefixUnaryExpression(node) || ts2.isPostfixUnaryExpression(node)) {
         return isPureTsExpression(node.operand, stableLocals);
       }
-      if (ts.isTypeOfExpression(node) || ts.isVoidExpression(node)) {
+      if (ts2.isTypeOfExpression(node) || ts2.isVoidExpression(node)) {
         return isPureTsExpression(node.expression, stableLocals);
       }
-      if (ts.isBinaryExpression(node)) {
-        if (ASSIGNMENT_OPERATOR_KINDS.has(node.operatorToken.kind) || node.operatorToken.kind === ts.SyntaxKind.CommaToken) {
+      if (ts2.isBinaryExpression(node)) {
+        if (ASSIGNMENT_OPERATOR_KINDS.has(node.operatorToken.kind) || node.operatorToken.kind === ts2.SyntaxKind.CommaToken) {
           return false;
         }
         return isPureTsExpression(node.left, stableLocals) && isPureTsExpression(node.right, stableLocals);
       }
-      if (ts.isConditionalExpression(node)) {
+      if (ts2.isConditionalExpression(node)) {
         return isPureTsExpression(node.condition, stableLocals) && isPureTsExpression(node.whenTrue, stableLocals) && isPureTsExpression(node.whenFalse, stableLocals);
       }
-      if (ts.isArrayLiteralExpression(node)) {
+      if (ts2.isArrayLiteralExpression(node)) {
         return node.elements.every((element) => {
-          if (ts.isSpreadElement(element)) {
+          if (ts2.isSpreadElement(element)) {
             return isPureTsExpression(element.expression, stableLocals);
           }
-          if (element.kind === ts.SyntaxKind.OmittedExpression) {
+          if (element.kind === ts2.SyntaxKind.OmittedExpression) {
             return false;
           }
           return isPureTsExpression(element, stableLocals);
         });
       }
-      if (ts.isObjectLiteralExpression(node)) {
+      if (ts2.isObjectLiteralExpression(node)) {
         return node.properties.every((property) => {
-          if (ts.isShorthandPropertyAssignment(property)) {
+          if (ts2.isShorthandPropertyAssignment(property)) {
             return isPureTsIdentifier(property.name, stableLocals);
           }
-          if (ts.isPropertyAssignment(property)) {
-            if (ts.isComputedPropertyName(property.name)) {
+          if (ts2.isPropertyAssignment(property)) {
+            if (ts2.isComputedPropertyName(property.name)) {
               return false;
             }
             return isPureTsExpression(property.initializer, stableLocals);
           }
-          if (ts.isMethodDeclaration(property)) {
-            return !ts.isComputedPropertyName(property.name);
+          if (ts2.isMethodDeclaration(property)) {
+            return !ts2.isComputedPropertyName(property.name);
           }
           return false;
         });
       }
-      if (ts.isPropertyAccessExpression(node)) {
+      if (ts2.isPropertyAccessExpression(node)) {
         return isPureTsExpression(node.expression, stableLocals);
       }
-      if (ts.isElementAccessExpression(node)) {
+      if (ts2.isElementAccessExpression(node)) {
         return isPureTsExpression(node.expression, stableLocals) && isPureTsExpression(node.argumentExpression, stableLocals);
       }
-      if (ts.isNewExpression(node)) {
-        if (!ts.isIdentifier(node.expression) || !PURE_CONSTRUCTORS.has(node.expression.text)) {
+      if (ts2.isNewExpression(node)) {
+        if (!ts2.isIdentifier(node.expression) || !PURE_CONSTRUCTORS.has(node.expression.text)) {
           return false;
         }
         return node.arguments?.every((argument) => {
-          if (ts.isSpreadElement(argument)) {
+          if (ts2.isSpreadElement(argument)) {
             return false;
           }
           return isPureTsExpression(argument, stableLocals);
         }) ?? true;
       }
-      if (ts.isCallExpression(node)) {
+      if (ts2.isCallExpression(node)) {
         return isPureTsCallExpression(node, stableLocals);
       }
       return false;
@@ -1385,14 +1647,14 @@ var sortKeysFixable = createRule({
         return false;
       }
       const tsCallee = esTreeNodeToTSNodeMap.get(calleeEsNode);
-      if (!tsCallee || !ts.isIdentifier(tsCallee)) {
+      if (!tsCallee || !ts2.isIdentifier(tsCallee)) {
         return false;
       }
       const symbol = tsChecker.getSymbolAtLocation(tsCallee);
       if (!symbol) {
         return false;
       }
-      const target = symbol.flags & ts.SymbolFlags.Alias ? tsChecker.getAliasedSymbol(symbol) : symbol;
+      const target = symbol.flags & ts2.SymbolFlags.Alias ? tsChecker.getAliasedSymbol(symbol) : symbol;
       const declaration = target.declarations?.[0];
       if (!declaration) {
         return false;
@@ -1422,20 +1684,20 @@ var sortKeysFixable = createRule({
       }
       return isPureImportedCallExpression(callExpression);
     };
-    const isUnionType = (type) => Boolean(type.flags & ts.TypeFlags.Union);
+    const isUnionType = (type) => Boolean(type.flags & ts2.TypeFlags.Union);
     const isObjectLikeType = (type) => {
-      if (type.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined | ts.TypeFlags.Void)) {
+      if (type.flags & (ts2.TypeFlags.Null | ts2.TypeFlags.Undefined | ts2.TypeFlags.Void)) {
         return false;
       }
       if (isUnionType(type)) {
         return type.types.every((member) => {
-          if (member.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined | ts.TypeFlags.Void)) {
+          if (member.flags & (ts2.TypeFlags.Null | ts2.TypeFlags.Undefined | ts2.TypeFlags.Void)) {
             return true;
           }
           return isObjectLikeType(member);
         });
       }
-      return Boolean(type.flags & (ts.TypeFlags.Object | ts.TypeFlags.Intersection));
+      return Boolean(type.flags & (ts2.TypeFlags.Object | ts2.TypeFlags.Intersection));
     };
     const callReturnsNominalInstance = (node) => {
       if (!tsChecker || !esTreeNodeToTSNodeMap)
@@ -4316,7 +4578,7 @@ var noNondeterministicRender = createRule({
 });
 
 // src/rules/no-redundant-type-annotation.ts
-import * as ts2 from "typescript";
+import * as ts3 from "typescript";
 var ALLOWED_INIT_TYPES = new Set([
   "CallExpression",
   "Identifier",
@@ -4334,23 +4596,23 @@ var noRedundantTypeAnnotation = createRule({
     if (!tsChecker || !esTreeNodeToTSNodeMap) {
       return {};
     }
-    const stringify = (type) => tsChecker.typeToString(type, undefined, ts2.TypeFormatFlags.NoTruncation | ts2.TypeFormatFlags.UseAliasDefinedOutsideCurrentScope);
+    const stringify = (type) => tsChecker.typeToString(type, undefined, ts3.TypeFormatFlags.NoTruncation | ts3.TypeFormatFlags.UseAliasDefinedOutsideCurrentScope);
     const referencesTypeParam = (typeNode, name) => {
       let found = false;
       const visit = (node) => {
         if (found)
           return;
-        if (ts2.isTypeReferenceNode(node) && ts2.isIdentifier(node.typeName) && node.typeName.text === name) {
+        if (ts3.isTypeReferenceNode(node) && ts3.isIdentifier(node.typeName) && node.typeName.text === name) {
           found = true;
           return;
         }
-        ts2.forEachChild(node, visit);
+        ts3.forEachChild(node, visit);
       };
       visit(typeNode);
       return found;
     };
     const leansOnContextualInference = (initNode) => {
-      const callLike = ts2.isCallExpression(initNode) || ts2.isNewExpression(initNode) ? initNode : null;
+      const callLike = ts3.isCallExpression(initNode) || ts3.isNewExpression(initNode) ? initNode : null;
       if (!callLike)
         return false;
       if (callLike.typeArguments && callLike.typeArguments.length > 0) {
@@ -4358,14 +4620,14 @@ var noRedundantTypeAnnotation = createRule({
       }
       const resolved = tsChecker.getResolvedSignature(callLike);
       const declaration = resolved?.declaration;
-      if (declaration && !ts2.isJSDocSignature(declaration)) {
+      if (declaration && !ts3.isJSDocSignature(declaration)) {
         const typeParams = declaration.typeParameters;
         if (!typeParams || typeParams.length === 0)
           return false;
         return typeParams.some((typeParam) => !declaration.parameters.some((parameter) => parameter.type !== undefined && referencesTypeParam(parameter.type, typeParam.name.text)));
       }
       const calleeType = tsChecker.getTypeAtLocation(callLike.expression);
-      const signatures = ts2.isNewExpression(callLike) ? calleeType.getConstructSignatures() : calleeType.getCallSignatures();
+      const signatures = ts3.isNewExpression(callLike) ? calleeType.getConstructSignatures() : calleeType.getCallSignatures();
       return signatures.some((signature) => (signature.getTypeParameters()?.length ?? 0) > 0);
     };
     return {
@@ -4383,17 +4645,17 @@ var noRedundantTypeAnnotation = createRule({
         const initTSNode = esTreeNodeToTSNodeMap.get(node.init);
         if (!annotationTSNode || !initTSNode)
           return;
-        if (!ts2.isTypeNode(annotationTSNode))
+        if (!ts3.isTypeNode(annotationTSNode))
           return;
         if (leansOnContextualInference(initTSNode))
           return;
         const annotationType = tsChecker.getTypeFromTypeNode(annotationTSNode);
         const initType = tsChecker.getTypeAtLocation(initTSNode);
-        const aliasSymbol = ts2.isTypeReferenceNode(annotationTSNode) ? tsChecker.getSymbolAtLocation(annotationTSNode.typeName) : undefined;
-        if (aliasSymbol && aliasSymbol.flags & ts2.SymbolFlags.TypeAlias && initType.aliasSymbol !== aliasSymbol) {
+        const aliasSymbol = ts3.isTypeReferenceNode(annotationTSNode) ? tsChecker.getSymbolAtLocation(annotationTSNode.typeName) : undefined;
+        if (aliasSymbol && aliasSymbol.flags & ts3.SymbolFlags.TypeAlias && initType.aliasSymbol !== aliasSymbol) {
           return;
         }
-        const bothAny = (annotationType.flags & ts2.TypeFlags.Any) !== 0 && (initType.flags & ts2.TypeFlags.Any) !== 0;
+        const bothAny = (annotationType.flags & ts3.TypeFlags.Any) !== 0 && (initType.flags & ts3.TypeFlags.Any) !== 0;
         if (bothAny)
           return;
         if (annotationType.aliasSymbol !== initType.aliasSymbol)
@@ -6270,6 +6532,7 @@ var src_default = {
     "modal-has-focus-management": modalHasFocusManagement,
     "no-button-navigation": noButtonNavigation,
     "no-chained-type-assertions": noChainedTypeAssertions,
+    "no-cycle": noCycle,
     "no-explicit-return-type": noExplicitReturnTypes,
     "no-import-meta-path": noImportMetaPath,
     "no-inline-object-types": noInlineObjectTypes,
