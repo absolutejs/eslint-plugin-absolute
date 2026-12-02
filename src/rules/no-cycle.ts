@@ -8,6 +8,12 @@ type Options = [
 		/** Allow a cycle that an `import()` closes: it loads after the module
 		 *  graph has evaluated, so it can't deadlock or see a half-built module. */
 		allowUnsafeDynamicCyclicDependency?: boolean;
+		/** Accepted so an import/no-cycle config moves over as written: no
+		 *  graph is needed to find these cycles, so there is none to turn off. */
+		disableScc?: boolean;
+		/** Accepted so an import/no-cycle config moves over as written: this
+		 *  rule never walks packages, so they are always ignored. */
+		ignoreExternal?: boolean;
 		/** Only report loops of at most this many imports. */
 		maxDepth?: number | "∞";
 	}?
@@ -104,6 +110,8 @@ export const noCycle = createRule<Options, "cycle">({
 				additionalProperties: false,
 				properties: {
 					allowUnsafeDynamicCyclicDependency: { type: "boolean" },
+					disableScc: { type: "boolean" },
+					ignoreExternal: { type: "boolean" },
 					maxDepth: {
 						anyOf: [
 							{ minimum: 1, type: "integer" },

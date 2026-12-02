@@ -756,6 +756,8 @@ var noCycle = createRule({
         additionalProperties: false,
         properties: {
           allowUnsafeDynamicCyclicDependency: { type: "boolean" },
+          disableScc: { type: "boolean" },
+          ignoreExternal: { type: "boolean" },
           maxDepth: {
             anyOf: [
               { minimum: 1, type: "integer" },
