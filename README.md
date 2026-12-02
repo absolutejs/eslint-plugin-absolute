@@ -129,6 +129,33 @@ every column rather than waiting for one to become load-bearing. `date` and
 and a zone on either would be a different kind of wrong. Settings handed over
 as a variable are skipped, since they can be neither read nor appended to.
 
+## Import cycles
+
+`absolute/no-cycle` reports an import that leads back to the importing
+module, with the whole loop:
+
+```
+Dependency cycle: src/a.ts → src/b.ts → src/c.ts → src/a.ts.
+```
+
+Imports resolve exactly as the project's TypeScript resolves them, from its
+`tsconfig.json` (`paths`, `moduleResolution`, `.ts`/`.tsx`, index files,
+`./x.js` written for `x.ts`), so there is no separate resolver to configure
+or disagree with the compiler. Type-only imports and exports are erased before
+anything runs and never count; an `import()` counts unless
+`allowUnsafeDynamicCyclicDependency` is set; `maxDepth` limits the loop
+(1 is a direct pair). Packages are never walked: one can't import the project
+back. The import graph is built once per run and shared by every file.
+
+It replaces `import/no-cycle`, with the same options:
+
+```js
+rules: {
+	'absolute/no-cycle': 'error',
+	'import/no-cycle': 'off'
+}
+```
+
 Enable `absolute/no-raw-browser-fetch` in the flat-config `files` block for
 browser modules that use a typed Eden API client. It checks calls to the
 global fetch function and its window, self and globalThis forms. Locally

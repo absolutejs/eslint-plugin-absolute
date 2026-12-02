@@ -127,3 +127,33 @@ test("type-aware rules are never cached: a file's findings can depend on files t
 		await rm(root, { force: true, recursive: true });
 	}
 }, 30_000);
+
+test("rules that read other files are never cached: a cycle can appear in a file that didn't change", async () => {
+	const root = await mkdtemp(join(process.cwd(), ".lint-report-"));
+	try {
+		await writeFile(
+			join(root, "eslint.config.mjs"),
+			`import absolute from ${JSON.stringify(join(process.cwd(), "dist/index.js"))};\nexport default [{plugins:{absolute},rules:{'absolute/no-cycle':'error'}}];`
+		);
+		await writeFile(join(root, "package.json"), '{"type":"module"}');
+		await writeFile(
+			join(root, "a.js"),
+			"import { b } from './b.js';\nexport const a = () => b;\n"
+		);
+		await writeFile(join(root, "b.js"), "export const b = 1;\n");
+		const cache = join(root, ".cache");
+		expect(report(root, cache).exitCode).toBe(0);
+		// a.js is unchanged; b.js now imports it back.
+		await writeFile(
+			join(root, "b.js"),
+			"import { a } from './a.js';\nexport const b = () => a;\n"
+		);
+		const after = report(root, cache);
+		expect(
+			after.rows.find((row) => row.file === "a.js")?.messages[0]?.ruleId
+		).toBe("absolute/no-cycle");
+		expect(existsSync(cache)).toBe(false);
+	} finally {
+		await rm(root, { force: true, recursive: true });
+	}
+}, 30_000);

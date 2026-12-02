@@ -5,6 +5,7 @@ import { headingOrder } from "./rules/heading-order";
 import { noNestedJSXReturn } from "./rules/no-nested-jsx-return";
 import { noChainedTypeAssertions } from "./rules/no-chained-type-assertions";
 import { noRawBrowserFetch } from "./rules/no-raw-browser-fetch";
+import { noCycle } from "./rules/no-cycle";
 import { explicitObjectTypes } from "./rules/explicit-object-types";
 import { sortKeysFixable } from "./rules/sort-keys-fixable";
 import { timestampWithTimezone } from "./rules/timestamp-with-timezone";
@@ -72,6 +73,7 @@ export default {
 		"modal-has-focus-management": modalHasFocusManagement,
 		"no-button-navigation": noButtonNavigation,
 		"no-chained-type-assertions": noChainedTypeAssertions,
+		"no-cycle": noCycle,
 		"no-explicit-return-type": noExplicitReturnTypes,
 		"no-import-meta-path": noImportMetaPath,
 		"no-inline-object-types": noInlineObjectTypes,
