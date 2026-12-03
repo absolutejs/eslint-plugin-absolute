@@ -5,6 +5,16 @@
 		{
 			"changes": [
 				{
+					"kind": "added",
+					"summary": "The project reporter lints only the files ABSOLUTE_ESLINT_REPORT_FILES names (a JSON array; ignored, uncovered and missing files are skipped), so a check after an edit lints what the edit wrote instead of the whole project, and each finding carries its automatic fix ({range, text})"
+				}
+			],
+			"date": "2026-12-03",
+			"version": "0.17.0"
+		},
+		{
+			"changes": [
+				{
 					"kind": "changed",
 					"summary": "absolute/no-cycle accepts import/no-cycle's ignoreExternal and disableScc, so a config moves over as written"
 				}
