@@ -101,19 +101,48 @@ const cacheOptions = (ESLint) => {
 	};
 };
 
+/* ABSOLUTE_ESLINT_REPORT_FILES, a JSON array of project-relative paths,
+ * limits the report to those files: Studio lints what an edit wrote, not the
+ * whole project, and a config with type-aware rules (never cached) then pays
+ * for those files' types instead of every file's (24 s per check on a
+ * 30-page app, 2026-12-03). Files the config ignores or doesn't cover, and
+ * files that no longer exist, are skipped. */
+const requestedFiles = () => {
+	const raw = process.env.ABSOLUTE_ESLINT_REPORT_FILES;
+	if (!raw) return null;
+	const parsed = JSON.parse(raw);
+	if (
+		!Array.isArray(parsed) ||
+		!parsed.every((file) => typeof file === "string")
+	)
+		throw new Error(
+			"ABSOLUTE_ESLINT_REPORT_FILES must be a JSON array of paths."
+		);
+
+	return parsed.filter((file) => existsSync(file));
+};
+
 try {
 	const { ESLint } = projectRequire("eslint");
 	const cached = cacheOptions(ESLint);
+	const files = requestedFiles();
+	const scope =
+		files === null ? {} : { errorOnUnmatchedPattern: false, warnIgnored: false };
 	const eslint =
 		cached.cache && !(await dependsOnOtherFiles(new ESLint()))
-			? new ESLint(cached)
-			: new ESLint();
-	const reports = await eslint.lintFiles(["."]);
+			? new ESLint({ ...cached, ...scope })
+			: new ESLint(scope);
+	const targets = files ?? ["."];
+	const reports = targets.length === 0 ? [] : await eslint.lintFiles(targets);
+	/* A finding's automatic fix ({range, text}, character offsets into the
+	 * file as linted) rides along, so a caller can apply the fixes on lines
+	 * it wrote without rewriting anyone else's. */
 	const results = reports.map(({ filePath, messages }) => ({
 		file: relative(process.cwd(), filePath),
 		messages: messages.map(
-			({ ruleId, message, line, column, severity }) => ({
+			({ ruleId, message, line, column, severity, fix }) => ({
 				column,
+				...(fix ? { fix: { range: fix.range, text: fix.text } } : {}),
 				line,
 				message,
 				ruleId,

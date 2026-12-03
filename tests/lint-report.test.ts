@@ -37,8 +37,9 @@ test("project reporting matches ordinary ESLint coverage, locations and severity
 				.map(({ filePath, messages }) => ({
 					file: filePath.slice(root.length + 1),
 					messages: messages.map(
-						({ ruleId, message, line, column, severity }) => ({
+						({ ruleId, message, line, column, severity, fix }) => ({
 							column,
+							...(fix ? { fix: { range: fix.range, text: fix.text } } : {}),
 							line,
 							message,
 							ruleId,
@@ -153,6 +154,78 @@ test("rules that read other files are never cached: a cycle can appear in a file
 			after.rows.find((row) => row.file === "a.js")?.messages[0]?.ruleId
 		).toBe("absolute/no-cycle");
 		expect(existsSync(cache)).toBe(false);
+	} finally {
+		await rm(root, { force: true, recursive: true });
+	}
+}, 30_000);
+
+type FileReportRow = {
+	file: string;
+	messages: Array<{
+		fix?: { range: [number, number]; text: string };
+		ruleId: string;
+	}>;
+};
+
+const reportFiles = (root: string, files: string[]) => {
+	const result = Bun.spawnSync(
+		[process.execPath, join(process.cwd(), "report.mjs")],
+		{
+			cwd: root,
+			env: {
+				...process.env,
+				ABSOLUTE_ESLINT_REPORT_FILES: JSON.stringify(files)
+			}
+		}
+	);
+
+	const rows: FileReportRow[] = JSON.parse(result.stdout.toString());
+
+	return rows;
+};
+
+test("a file list limits the report to those files, skipping ignored and missing ones", async () => {
+	const root = await mkdtemp(join(process.cwd(), ".lint-report-"));
+	try {
+		await writeFile(
+			join(root, "eslint.config.mjs"),
+			"export default [{ignores:['ignored.js']},{rules:{'no-debugger':'error'}}]"
+		);
+		await Promise.all(
+			["edited.js", "untouched.js", "ignored.js"].map((name) =>
+				writeFile(join(root, name), "debugger;")
+			)
+		);
+		await writeFile(join(root, "styles.css"), "a{}");
+		const rows = reportFiles(root, [
+			"edited.js",
+			"ignored.js",
+			"gone.js",
+			"styles.css"
+		]);
+		expect(rows.map((row) => row.file)).toEqual(["edited.js"]);
+		expect(rows[0]?.messages.map((message) => message.ruleId)).toEqual([
+			"no-debugger"
+		]);
+		expect(reportFiles(root, [])).toEqual([]);
+	} finally {
+		await rm(root, { force: true, recursive: true });
+	}
+}, 30_000);
+
+test("a fixable finding carries its fix", async () => {
+	const root = await mkdtemp(join(process.cwd(), ".lint-report-"));
+	try {
+		await writeFile(
+			join(root, "eslint.config.mjs"),
+			"export default [{rules:{'prefer-const':'error'}}]"
+		);
+		await writeFile(join(root, "edited.js"), "let kept = 1;\nconsole.log(kept);\n");
+		const [row] = reportFiles(root, ["edited.js"]);
+		expect(row?.messages[0]).toMatchObject({
+			fix: { range: [0, 13], text: "const kept = 1;" },
+			ruleId: "prefer-const"
+		});
 	} finally {
 		await rm(root, { force: true, recursive: true });
 	}
