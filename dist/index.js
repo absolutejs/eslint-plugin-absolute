@@ -1951,7 +1951,8 @@ var sortKeysFixable = createRule({
       let separator;
       if (isMultiline) {
         const col = fixableProps[0].loc.start.column;
-        const indent = sourceCode.text.slice(fixableProps[0].range[0] - col, fixableProps[0].range[0]);
+        const prefix = sourceCode.text.slice(fixableProps[0].range[0] - col, fixableProps[0].range[0]);
+        const indent = prefix.replace(/[^ \t]/gu, " ");
         separator = `,
 ${indent}`;
       } else {

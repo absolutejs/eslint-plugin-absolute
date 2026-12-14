@@ -12,6 +12,14 @@ const ruleTester = new RuleTester({
 ruleTester.run("sort-keys-fixable", sortKeysFixable, {
 	invalid: [
 		{
+			code: `const obj = { b: 1,
+              a: 2 };`,
+			errors: [{ messageId: "unsorted" }],
+			name: "an inline first key never copies the declaration into indentation",
+			output: `const obj = { a: 2,
+              b: 1 };`
+		},
+		{
 			code: `const obj = { b: 1, a: 2 };`,
 			errors: [{ messageId: "unsorted" }],
 			name: "basic unsorted, single line",

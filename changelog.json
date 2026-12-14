@@ -5,6 +5,16 @@
 		{
 			"changes": [
 				{
+					"kind": "fixed",
+					"summary": "Preserve valid JavaScript when sorting multiline object keys that begin on the opening brace line"
+				}
+			],
+			"date": "2026-12-14",
+			"version": "0.17.1"
+		},
+		{
+			"changes": [
+				{
 					"kind": "added",
 					"summary": "The project reporter lints only the files ABSOLUTE_ESLINT_REPORT_FILES names (a JSON array; ignored, uncovered and missing files are skipped), so a check after an edit lints what the edit wrote instead of the whole project, and each finding carries its automatic fix ({range, text})"
 				}

@@ -2104,10 +2104,13 @@ export const sortKeysFixable = createRule<Options, MessageIds>({
 			if (isMultiline) {
 				// Detect indentation from the first property's column
 				const col = fixableProps[0]!.loc.start.column;
-				const indent = sourceCode.text.slice(
+				const prefix = sourceCode.text.slice(
 					fixableProps[0]!.range[0] - col,
 					fixableProps[0]!.range[0]
 				);
+				// The first key may follow code on the opening line. Never
+				// duplicate that code when aligning the subsequent keys.
+				const indent = prefix.replace(/[^ \t]/gu, " ");
 				separator = `,\n${indent}`;
 			} else {
 				separator = ", ";
