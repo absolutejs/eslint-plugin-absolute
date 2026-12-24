@@ -5,6 +5,16 @@
 		{
 			"changes": [
 				{
+					"kind": "added",
+					"summary": "The project reporter says where its time went when ABSOLUTE_ESLINT_REPORT_TIMINGS=1: one JSON line on stderr with each rule's milliseconds, the total, and the rules that keep every lint cold because they hold on to other files' contents. stdout is unchanged"
+				}
+			],
+			"date": "2026-12-24",
+			"version": "0.18.0"
+		},
+		{
+			"changes": [
+				{
 					"kind": "fixed",
 					"summary": "Preserve valid JavaScript when sorting multiline object keys that begin on the opening brace line"
 				}

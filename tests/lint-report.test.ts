@@ -230,3 +230,30 @@ test("a fixable finding carries its fix", async () => {
 		await rm(root, { force: true, recursive: true });
 	}
 }, 30_000);
+
+test("timings name each rule's time and the rules that keep a lint cold, on stderr only", async () => {
+	const root = await mkdtemp(join(process.cwd(), ".lint-report-"));
+	try {
+		await writeFile(
+			join(root, "eslint.config.mjs"),
+			"const slow={create:()=>({Program(){const end=performance.now()+30;while(performance.now()<end);}})};const quiet={create:()=>({})};export default [{plugins:{import:{rules:{'no-cycle':quiet}},absolute:{rules:{'no-cycle':quiet}},mine:{rules:{slow}}},rules:{'import/no-cycle':'error','absolute/no-cycle':'error','mine/slow':'error'}}]"
+		);
+		await writeFile(join(root, "a.js"), "const a = 1;");
+		const run = (timings: Record<string, string>) =>
+			Bun.spawnSync([process.execPath, join(process.cwd(), "report.mjs")], {
+				cwd: root,
+				env: { ...process.env, ...timings }
+			});
+		const plain = run({});
+		const timed = run({ ABSOLUTE_ESLINT_REPORT_TIMINGS: "1" });
+		expect(timed.stdout.toString()).toBe(plain.stdout.toString());
+		expect(plain.stderr.toString()).toBe("");
+		const { absoluteLintTimings } = JSON.parse(timed.stderr.toString());
+		expect(absoluteLintTimings.files).toBe(2);
+		expect(absoluteLintTimings.rules["mine/slow"]).toBeGreaterThanOrEqual(60);
+		expect(absoluteLintTimings.keepsCaches).toEqual(["import/no-cycle"]);
+		expect(absoluteLintTimings.totalMs).toBeGreaterThanOrEqual(60);
+	} finally {
+		await rm(root, { force: true, recursive: true });
+	}
+}, 30_000);
