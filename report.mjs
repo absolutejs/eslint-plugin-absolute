@@ -146,14 +146,14 @@ const withStats = (ESLint, options) => {
 	}
 };
 const reportTimings = async (eslint, reports, startedAt) => {
-	const rules = {};
+	const rules = new Map();
 	let parseMs = 0;
 	for (const pass of reports.flatMap(
 		(report) => report.stats?.times?.passes ?? []
 	)) {
 		parseMs += pass.parse?.total ?? 0;
 		for (const [rule, { total }] of Object.entries(pass.rules ?? {}))
-			rules[rule] = (rules[rule] ?? 0) + total;
+			rules.set(rule, (rules.get(rule) ?? 0) + total);
 	}
 	const configs = await sampleConfigs(eslint);
 	const keepsCaches = new Set(
@@ -168,10 +168,7 @@ const reportTimings = async (eslint, reports, startedAt) => {
 				keepsCaches: [...keepsCaches],
 				parseMs: Math.round(parseMs),
 				rules: Object.fromEntries(
-					Object.entries(rules).map(([rule, ms]) => [
-						rule,
-						Math.round(ms)
-					])
+					[...rules].map(([rule, spent]) => [rule, Math.round(spent)])
 				),
 				totalMs: Math.round(performance.now() - startedAt)
 			}
