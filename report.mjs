@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join, relative } from "node:path";
+import { performance } from "node:perf_hooks";
 import process from "node:process";
 
 // Resolve ESLint and its plugins from the project, including when the reporter
@@ -54,22 +55,27 @@ const enabled = (entry) => {
 
 	return level !== 0 && level !== "off" && level !== undefined;
 };
-const readsOtherFiles = (rules = {}) =>
-	Object.entries(rules).some(
-		([name, entry]) =>
-			enabled(entry) &&
-			(name.endsWith("/no-cycle") ||
-				(name.endsWith("/no-unused-modules") &&
-					Array.isArray(entry) &&
-					entry[1]?.unusedExports === true))
-	);
+const rulesReadingOtherFiles = (rules = {}) =>
+	Object.entries(rules)
+		.filter(
+			([name, entry]) =>
+				enabled(entry) &&
+				(name.endsWith("/no-cycle") ||
+					(name.endsWith("/no-unused-modules") &&
+						Array.isArray(entry) &&
+						entry[1]?.unusedExports === true))
+		)
+		.map(([name]) => name);
 
-const dependsOnOtherFiles = async (eslint) => {
-	const configs = await Promise.all(
+const sampleConfigs = (eslint) =>
+	Promise.all(
 		SAMPLE_FILES.map((file) =>
 			eslint.calculateConfigForFile(file).catch(() => undefined)
 		)
 	);
+
+const dependsOnOtherFiles = async (eslint) => {
+	const configs = await sampleConfigs(eslint);
 
 	return configs.some((config) => {
 		const options = config?.languageOptions?.parserOptions;
@@ -78,7 +84,7 @@ const dependsOnOtherFiles = async (eslint) => {
 			options?.project ||
 			options?.projectService ||
 			options?.programs ||
-			readsOtherFiles(config?.rules)
+			rulesReadingOtherFiles(config?.rules).length > 0
 		);
 	});
 };
@@ -122,7 +128,59 @@ const requestedFiles = () => {
 	return parsed.filter((file) => existsSync(file));
 };
 
+/* ABSOLUTE_ESLINT_REPORT_TIMINGS=1 adds one line to stderr that says where
+ * the time went, so a host can name the rule that makes a project's lint slow:
+ * {"absoluteLintTimings": {"files", "totalMs", "parseMs", "rules": {id: ms},
+ * "keepsCaches": [ids]}}. keepsCaches are rules that hold on to other files'
+ * contents, so a lint process can't be kept running between checks and each
+ * check pays for a cold start (absolute/no-cycle re-reads what changed). A
+ * file ESLint answered from its cache has no timings. stdout never changes. */
+const wantsTimings = process.env.ABSOLUTE_ESLINT_REPORT_TIMINGS === "1";
+const withStats = (ESLint, options) => {
+	if (!wantsTimings) return new ESLint(options);
+	try {
+		return new ESLint({ ...options, stats: true });
+	} catch {
+		/* ESLint before 9 has no stats option: the total is still reported. */
+		return new ESLint(options);
+	}
+};
+const reportTimings = async (eslint, reports, startedAt) => {
+	const rules = {};
+	let parseMs = 0;
+	for (const pass of reports.flatMap(
+		(report) => report.stats?.times?.passes ?? []
+	)) {
+		parseMs += pass.parse?.total ?? 0;
+		for (const [rule, { total }] of Object.entries(pass.rules ?? {}))
+			rules[rule] = (rules[rule] ?? 0) + total;
+	}
+	const configs = await sampleConfigs(eslint);
+	const keepsCaches = new Set(
+		configs
+			.flatMap((config) => rulesReadingOtherFiles(config?.rules))
+			.filter((rule) => rule !== "absolute/no-cycle")
+	);
+	console.error(
+		JSON.stringify({
+			absoluteLintTimings: {
+				files: reports.length,
+				keepsCaches: [...keepsCaches],
+				parseMs: Math.round(parseMs),
+				rules: Object.fromEntries(
+					Object.entries(rules).map(([rule, ms]) => [
+						rule,
+						Math.round(ms)
+					])
+				),
+				totalMs: Math.round(performance.now() - startedAt)
+			}
+		})
+	);
+};
+
 try {
+	const startedAt = performance.now();
 	const { ESLint } = projectRequire("eslint");
 	const cached = cacheOptions(ESLint);
 	const files = requestedFiles();
@@ -130,8 +188,8 @@ try {
 		files === null ? {} : { errorOnUnmatchedPattern: false, warnIgnored: false };
 	const eslint =
 		cached.cache && !(await dependsOnOtherFiles(new ESLint()))
-			? new ESLint({ ...cached, ...scope })
-			: new ESLint(scope);
+			? withStats(ESLint, { ...cached, ...scope })
+			: withStats(ESLint, scope);
 	const targets = files ?? ["."];
 	const reports = targets.length === 0 ? [] : await eslint.lintFiles(targets);
 	/* A finding's automatic fix ({range, text}, character offsets into the
@@ -151,6 +209,7 @@ try {
 		)
 	}));
 	console.log(JSON.stringify(results));
+	if (wantsTimings) await reportTimings(eslint, reports, startedAt);
 	if (reports.some((report) => report.errorCount > 0)) process.exitCode = 1;
 } catch (cause) {
 	console.error(cause);
