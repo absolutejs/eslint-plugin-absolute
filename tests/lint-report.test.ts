@@ -39,7 +39,9 @@ test("project reporting matches ordinary ESLint coverage, locations and severity
 					messages: messages.map(
 						({ ruleId, message, line, column, severity, fix }) => ({
 							column,
-							...(fix ? { fix: { range: fix.range, text: fix.text } } : {}),
+							...(fix
+								? { fix: { range: fix.range, text: fix.text } }
+								: {}),
 							line,
 							message,
 							ruleId,
@@ -220,7 +222,10 @@ test("a fixable finding carries its fix", async () => {
 			join(root, "eslint.config.mjs"),
 			"export default [{rules:{'prefer-const':'error'}}]"
 		);
-		await writeFile(join(root, "edited.js"), "let kept = 1;\nconsole.log(kept);\n");
+		await writeFile(
+			join(root, "edited.js"),
+			"let kept = 1;\nconsole.log(kept);\n"
+		);
 		const [row] = reportFiles(root, ["edited.js"]);
 		expect(row?.messages[0]).toMatchObject({
 			fix: { range: [0, 13], text: "const kept = 1;" },
@@ -240,19 +245,92 @@ test("timings name each rule's time and the rules that keep a lint cold, on stde
 		);
 		await writeFile(join(root, "a.js"), "const a = 1;");
 		const run = (timings: Record<string, string>) =>
-			Bun.spawnSync([process.execPath, join(process.cwd(), "report.mjs")], {
-				cwd: root,
-				env: { ...process.env, ...timings }
-			});
+			Bun.spawnSync(
+				[process.execPath, join(process.cwd(), "report.mjs")],
+				{
+					cwd: root,
+					env: { ...process.env, ...timings }
+				}
+			);
 		const plain = run({});
 		const timed = run({ ABSOLUTE_ESLINT_REPORT_TIMINGS: "1" });
 		expect(timed.stdout.toString()).toBe(plain.stdout.toString());
 		expect(plain.stderr.toString()).toBe("");
 		const { absoluteLintTimings } = JSON.parse(timed.stderr.toString());
 		expect(absoluteLintTimings.files).toBe(2);
-		expect(absoluteLintTimings.rules["mine/slow"]).toBeGreaterThanOrEqual(60);
+		expect(absoluteLintTimings.rules["mine/slow"]).toBeGreaterThanOrEqual(
+			60
+		);
 		expect(absoluteLintTimings.keepsCaches).toEqual(["import/no-cycle"]);
 		expect(absoluteLintTimings.totalMs).toBeGreaterThanOrEqual(60);
+	} finally {
+		await rm(root, { force: true, recursive: true });
+	}
+}, 30_000);
+
+test("a report past the host's limit drops fixes, then warnings, and says how many are missing", async () => {
+	const root = await mkdtemp(join(process.cwd(), ".lint-report-"));
+	try {
+		await writeFile(
+			join(root, "eslint.config.mjs"),
+			"export default [{rules:{'no-debugger':'error','prefer-const':'warn'}}]"
+		);
+		await writeFile(
+			join(root, "a.js"),
+			`let used = 1; used;\n{ let one = 1; one; }\n{ let two = 2; two; }\ndebugger;`
+		);
+		const run = (limit?: number) => {
+			const result = Bun.spawnSync(
+				[process.execPath, join(process.cwd(), "report.mjs")],
+				{
+					cwd: root,
+					env: {
+						...process.env,
+						...(limit
+							? {
+									ABSOLUTE_ESLINT_REPORT_MAX_BYTES:
+										String(limit)
+								}
+							: {})
+					}
+				}
+			);
+			const rows: {
+				file: string;
+				messages: { fix?: unknown; severity: number }[];
+			}[] = JSON.parse(result.stdout.toString());
+
+			return {
+				bytes: result.stdout.length - 1,
+				exitCode: result.exitCode,
+				files: rows.length,
+				messages: rows.flatMap(({ messages }) => messages),
+				stderr: result.stderr.toString()
+			};
+		};
+		const full = run();
+		expect(full.messages).toHaveLength(4);
+		expect(run(full.bytes)).toEqual(full);
+
+		const withoutFixes = run(full.bytes - 1);
+		expect(withoutFixes.messages).toHaveLength(4);
+		expect(withoutFixes.messages.some(({ fix }) => fix)).toBe(false);
+		expect(withoutFixes.stderr).toBe("");
+
+		const limit = withoutFixes.bytes - 1;
+		const short = run(limit);
+		expect(short.bytes).toBeLessThanOrEqual(limit);
+		expect(short.exitCode).toBe(1);
+		expect(short.files).toBe(full.files);
+		expect(
+			short.messages.filter(({ severity }) => severity === 2)
+		).toHaveLength(1);
+		expect(JSON.parse(short.stderr)).toEqual({
+			absoluteLintOmitted: {
+				errors: 0,
+				warnings: 4 - short.messages.length
+			}
+		});
 	} finally {
 		await rm(root, { force: true, recursive: true });
 	}

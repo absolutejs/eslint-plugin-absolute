@@ -6,6 +6,16 @@
 			"changes": [
 				{
 					"kind": "added",
+					"summary": "The project reporter keeps its output within ABSOLUTE_ESLINT_REPORT_MAX_BYTES, so a large project's findings are read instead of cut off part-way: automatic fixes are left out first, then warnings before errors, and one JSON line on stderr says how many findings are missing"
+				}
+			],
+			"date": "2026-12-24",
+			"version": "0.19.0"
+		},
+		{
+			"changes": [
+				{
+					"kind": "added",
 					"summary": "The project reporter says where its time went when ABSOLUTE_ESLINT_REPORT_TIMINGS=1: one JSON line on stderr with each rule's milliseconds, the total, and the rules that keep every lint cold because they hold on to other files' contents. stdout is unchanged"
 				}
 			],

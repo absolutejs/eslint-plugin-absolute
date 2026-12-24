@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { Buffer } from "node:buffer";
 import console from "node:console";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
@@ -176,13 +177,70 @@ const reportTimings = async (eslint, reports, startedAt) => {
 	);
 };
 
+/* ABSOLUTE_ESLINT_REPORT_MAX_BYTES keeps stdout within what the host reads.
+ * A report cut off part-way is no report at all: a 1,038-file app's 6,645
+ * findings came to 1.7 MB, half of it fixes, and its host showed none of
+ * them (2026-12-24). Past the limit the fixes go first; if that isn't enough,
+ * errors are kept before warnings and one line on stderr says how many were
+ * left out: {"absoluteLintOmitted": {"errors", "warnings"}}. The exit code
+ * still counts everything. */
+const maxBytes =
+	Number(process.env.ABSOLUTE_ESLINT_REPORT_MAX_BYTES) || Infinity;
+const ERROR = 2;
+const bytesOf = (value) => Buffer.byteLength(JSON.stringify(value));
+const complete = (results) => ({
+	omitted: { errors: 0, warnings: 0 },
+	results
+});
+const fitReport = (results) => {
+	if (bytesOf(results) <= maxBytes) return complete(results);
+	const plain = results.map(({ file, messages }) => ({
+		file,
+		messages: messages.map(
+			({ column, line, message, ruleId, severity }) => ({
+				column,
+				line,
+				message,
+				ruleId,
+				severity
+			})
+		)
+	}));
+	if (bytesOf(plain) <= maxBytes) return complete(plain);
+	let left =
+		maxBytes - bytesOf(plain.map(({ file }) => ({ file, messages: [] })));
+	const all = plain.flatMap(({ messages }) => messages);
+	const ordered = [
+		...all.filter(({ severity }) => severity === ERROR),
+		...all.filter(({ severity }) => severity !== ERROR)
+	];
+	const kept = new Set();
+	for (const message of ordered) {
+		left -= bytesOf(message) + 1;
+		if (left < 0) break;
+		kept.add(message);
+	}
+	const omitted = all.filter((message) => !kept.has(message));
+	const errors = omitted.filter(({ severity }) => severity === ERROR).length;
+
+	return {
+		omitted: { errors, warnings: omitted.length - errors },
+		results: plain.map(({ file, messages }) => ({
+			file,
+			messages: messages.filter((message) => kept.has(message))
+		}))
+	};
+};
+
 try {
 	const startedAt = performance.now();
 	const { ESLint } = projectRequire("eslint");
 	const cached = cacheOptions(ESLint);
 	const files = requestedFiles();
 	const scope =
-		files === null ? {} : { errorOnUnmatchedPattern: false, warnIgnored: false };
+		files === null
+			? {}
+			: { errorOnUnmatchedPattern: false, warnIgnored: false };
 	const eslint =
 		cached.cache && !(await dependsOnOtherFiles(new ESLint()))
 			? withStats(ESLint, { ...cached, ...scope })
@@ -205,7 +263,10 @@ try {
 			})
 		)
 	}));
-	console.log(JSON.stringify(results));
+	const { omitted, results: fitted } = fitReport(results);
+	console.log(JSON.stringify(fitted));
+	if (omitted.errors + omitted.warnings > 0)
+		console.error(JSON.stringify({ absoluteLintOmitted: omitted }));
 	if (wantsTimings) await reportTimings(eslint, reports, startedAt);
 	if (reports.some((report) => report.errorCount > 0)) process.exitCode = 1;
 } catch (cause) {
